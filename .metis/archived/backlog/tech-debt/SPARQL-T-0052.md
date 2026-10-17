@@ -33,7 +33,7 @@ walk-the-consumers rule.
 record's CLI release rather than the library's:
 
 - `RECORD-T-0048`: the tool installs as **`rdfrecord`**, one word, so it sits
-  on PATH beside vsuite-be's `rdfgen`, `rdfcheck`, `rdffmt` and `rdfseed`
+  on PATH beside the other `rdf`-prefixed tools a consumer installs
   instead of claiming a word as common as "record". `make install` builds it
   at `-o:speed` into `build/rdfrecord-release`, never over the debug binary
   the record's own suite asserts exit codes against.
