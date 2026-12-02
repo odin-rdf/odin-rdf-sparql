@@ -247,10 +247,26 @@ jobs:
       # read and written identically. This engine links the library and
       # never the tool: no source change, `make test` green, the survey
       # byte-identical, every `bench/` count unmoved (SPARQL-T-0052).
+      #
+      # `v0.10.1` (2026-12-02): a test-only release of the record, and the
+      # **library is byte-identical to `v0.10.0`** — no change to the
+      # exported surface or the format. Odin `dev-2026-12` changed two
+      # things under the record's tests: `core:encoding/hex.decode` answers
+      # an `Error` where it answered a `bool`, which `record/encode_test.odin`
+      # now follows, and `odin test` refuses a package with no `@(test)`
+      # procedure, so the record's `make test` no longer names
+      # `record/ingest`. The first is why this pin had to move: the
+      # record's `_test.odin` files are part of package `record` whenever
+      # this repository vets or tests it (a naming convention, not a build
+      # tag), so at `v0.10.0` under `dev-2026-12` both `make check` and
+      # `make test` here fail to compile on `encode_test.odin`, in code this
+      # engine never calls. No source change here: `make check` and
+      # `make test` green under `dev-2026-12`, the survey unmoved at 546 of
+      # 556 evaluable entries.
       - uses: actions/checkout@v5
         with:
           repository: odin-rdf/odin-rdf-record
-          ref: v0.10.0
+          ref: v0.10.1
           path: odin-rdf-record
 
       - uses: laytan/setup-odin@v2
