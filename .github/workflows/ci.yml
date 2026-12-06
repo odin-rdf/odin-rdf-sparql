@@ -263,10 +263,29 @@ jobs:
       # engine never calls. No source change here: `make check` and
       # `make test` green under `dev-2026-12`, the survey unmoved at 546 of
       # 556 evaluable entries.
+      #
+      # `v0.11.0` (2026-12-06): an API change, not a format change — the
+      # log format is still 2, and a `v0.10.1` store reads and writes
+      # identically. Two names: `LOG_FORMAT_VERSION`, the format's version
+      # made public with the rule for raising it (log.md par. 3), and
+      # `Open_Error.Version_Mismatch`, a sound header of another version,
+      # which until now was reported as the damaged header `.Bad_Header`.
+      # The new value sits after `.Bad_Header`, not at the end of the enum,
+      # so an exhaustive `switch` on `Open_Error` would stop compiling.
+      # Nothing here has one: every `store_open` call site — the suites,
+      # the guards, the W3C harness, `bench/store.odin` and the README's
+      # example — compares against `.None` and nothing else, and nothing
+      # names `.Bad_Header`. No `#assert` on `LOG_FORMAT_VERSION` either:
+      # every store this repository opens is on the memory seam and lives
+      # for one run, so it keeps no store across releases for the version
+      # to guard; an application that does holds the assert beside its
+      # pin. No source change here: `make check` and `make test` green
+      # under `dev-2026-12`, the survey unmoved at 546 of 556 evaluable
+      # entries.
       - uses: actions/checkout@v5
         with:
           repository: odin-rdf/odin-rdf-record
-          ref: v0.10.1
+          ref: v0.11.0
           path: odin-rdf-record
 
       - uses: laytan/setup-odin@v2
