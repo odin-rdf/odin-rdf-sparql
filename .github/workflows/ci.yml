@@ -31,9 +31,10 @@ jobs:
   test:
     # Nothing here links LMDB or any other native code since SPARQL-T-0031:
     # odin-rdf-record is pure Odin and the suites open every store over its
-    # platform-free memory seam, so all three runners build and run the same
-    # thing. Before the port this job ran wherever odin-rdf-store had a
-    # vendored LMDB archive for the platform.
+    # platform-free memory seam, so every runner builds and runs the same
+    # thing, and since 2026-12-18 there is one, Linux (below). Before the
+    # port this job ran wherever odin-rdf-store had a vendored LMDB archive
+    # for the platform.
     strategy:
       fail-fast: false
       matrix:
@@ -58,7 +59,14 @@ jobs:
         #
         # odin-rdf-parser keeps its Windows leg: a pure library with no
         # platform dependency, independently usable, nothing below it.
-        os: [ubuntu-latest, macos-latest]
+        #
+        # **macOS was dropped on 2026-12-18**, the owner's decision for the
+        # family: a macOS runner bills about ten times a Linux one. darwin is
+        # still supported — it is the record's development platform — and
+        # nothing here is platform-specific: no native code is linked, and
+        # every store a test opens is over the memory seam.
+        # 2026-12-18: darwin is covered by maintainers' local `make test`, not CI.
+        os: [ubuntu-latest]
     runs-on: ${{ matrix.os }}
 
     steps:

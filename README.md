@@ -208,7 +208,7 @@ uses. **Linux and macOS only** — odin-rdf-record has no Windows
 (`RECORD-A-0011`). **The suites in this repository use `record.Mem_FS` and
 `record.mem_file_ops(&fs)` instead** — the same store with its log in
 memory, so a test needs no directory, no cleanup and no uniqueness, and
-CI leaves nothing behind on either runner. `tests/readme` therefore compiles this example with the
+CI leaves nothing behind. `tests/readme` therefore compiles this example with the
 memory seam substituted for the two `posix_file_ops` lines; nothing else
 about it differs.
 
@@ -441,8 +441,8 @@ There is **no `Term_ID` width matrix**. It existed because
 odin-rdf-store's id width was a build-time choice and this project
 compiled the store's sources into its own binaries; odin-rdf-record's
 widths are fixed by design, its inline term encoding having been frozen
-at first write. `make test` runs once, and the same run on all three CI
-runners, because nothing here links native code.
+at first write. `make test` runs once, and the same run on every
+platform, because nothing here links native code.
 
 ```sh
 make test    # unit tests, guards, the README examples, the W3C suites
