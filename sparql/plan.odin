@@ -364,6 +364,12 @@ Plan_Table :: struct {
 // and the clause still ranges over the graphs. Then the graphs have to
 // be enumerated.
 //
+// It also goes directly in front of every property path under GRAPH ?g,
+// because a path reads the graph rather than binding it (see the Alg_Path
+// case of plan_build). There the slot is usually bound already, and the
+// operator then only checks that the graph it names exists — one probe,
+// not a scan.
+//
 // The store cannot be asked for its graphs, so this scans everything and
 // keeps the distinct graph IDs. That is the third store-evidence item
 // for SPARQL-T-0019: a dataset's list of named graphs is something a
@@ -779,7 +785,28 @@ plan_build :: proc(b: ^Plan_Builder, a: Algebra) -> (p: Plan, ok: bool) {
 		if !object_ok {
 			return nil, false
 		}
-		return build_path(b, subject, v.path, object)
+		path := build_path(b, subject, v.path, object) or_return
+		if !plan_ref_is_var(b.graph) || !plan_has_path(path) {
+			return path, true
+		}
+		// Under GRAPH ?g a path operator reads the graph slot rather than
+		// binding it, so a graph scan goes directly in front of it and the
+		// pattern binds its graph the way a triple pattern does: by
+		// enumerating when nothing has bound it yet, and by checking that
+		// the graph exists when something has. Putting the scan here and
+		// not above the clause's body is what makes the invariant hold
+		// however the body is planned — a body beside an OPTIONAL or a
+		// MINUS, a subquery or an EXISTS is collected on its own before
+		// the query runs, with nothing bound, and a scan above the body
+		// cannot reach into it (path_graph_id's assertion; see
+		// graph_path_test.odin). The cost is one probe per run when the
+		// graph is already bound.
+		scan := new(Plan_Graph_Scan, b.allocator)
+		scan.slot = b.graph.slot
+		node := new(Plan_Join, b.allocator)
+		node.left = scan
+		node.right = path
+		return node, true
 	case ^Alg_Left_Join:
 		for condition in v.conditions {
 			if !expr_check(b, condition) {
@@ -882,13 +909,19 @@ plan_build :: proc(b: ^Plan_Builder, a: Algebra) -> (p: Plan, ok: bool) {
 			node.left = scan
 			node.right = scoped(b, inner)
 			body = node
-		} else if plan_blocks(inner) {
+		} else if plan_blocks(inner) || plan_projects(inner) {
 			// A blocking operator under GRAPH ?g has to run once per
 			// graph, and having the triple patterns carry the graph
 			// position does not achieve that: the pattern would match
 			// every graph and the group or the sort would collapse them
 			// into one answer. So the graphs are enumerated and the body
 			// is run against each.
+			//
+			// A subquery has to as well, blocking or not: its projection
+			// keeps the query variables it names and masks the engine's
+			// graph slot with the rest, so run inline its solutions would
+			// reach Plan_Graph_Bind with no graph and ?g would come back
+			// unbound.
 			//
 			// It is materialized *correlated*: collected once per graph
 			// rather than once per query. Collecting is what makes the
@@ -908,18 +941,10 @@ plan_build :: proc(b: ^Plan_Builder, a: Algebra) -> (p: Plan, ok: bool) {
 			node.left = scan
 			node.right = collected
 			body = node
-		} else if plan_has_path(inner) {
-			// A path operator reads the active graph rather than binding
-			// it, so a body holding one needs the graph bound before it
-			// runs even when the body also has triple patterns that could
-			// have bound it themselves. See plan_has_path.
-			scan := new(Plan_Graph_Scan, b.allocator)
-			scan.slot = inner_slot
-			node := new(Plan_Join, b.allocator)
-			node.left = scan
-			node.right = scoped(b, inner)
-			body = node
 		}
+		// A path operator in the body needs no case here: plan building
+		// put a graph scan directly in front of it (the Alg_Path case), so
+		// it binds the graph slot the way a triple pattern does.
 		bind := new(Plan_Graph_Bind, b.allocator)
 		bind.slot = ref.slot
 		bind.graph = inner_slot
@@ -1318,51 +1343,92 @@ build_path_repeat :: proc(
 	return node, true
 }
 
-// plan_has_path reports whether a sub-plan holds a property-path operator.
+// plan_has_path reports whether a property-path pattern's plan holds a
+// repeat operator, which is what decides whether the pattern needs a graph
+// scan in front of it under `GRAPH ?g` (the Alg_Path case of plan_build).
 //
-// It decides one thing: whether `GRAPH ?g` has to enumerate its graphs.
-// A triple pattern carries the graph position and binds ?g by matching, so
-// a body made of triple patterns needs no help. A path operator instead
-// *reads* the active graph — its traversal and its nodes(G) enumeration
-// both have to know which graph they are in before they start — so ?g has
-// to be bound before it runs, whatever else the body contains.
+// A triple pattern carries the graph position and binds ?g's slot by
+// matching. A Plan_Path instead *reads* the active graph — its traversal
+// and its nodes(G) enumeration both have to know which graph they are in
+// before they start — so the slot has to be bound before it runs. A
+// negated property set is a pattern in this respect: it matches with the
+// graph position as a variable and binds it. What build_path produces is
+// made of those, of the BGPs a link compiles to, and of the unions and
+// joins that put them together, so those are all this has to look
+// through.
 @(private = "file")
 plan_has_path :: proc(p: Plan) -> bool {
 	switch v in p {
-	case ^Plan_NPS, ^Plan_Path:
+	case ^Plan_Path:
 		return true
-	case ^Plan_BGP, ^Plan_Nothing, ^Plan_Unit, ^Plan_Table, ^Plan_Graph_Scan:
-		return false
-	case ^Plan_Filter:
-		return plan_has_path(v.input)
-	case ^Plan_Project:
-		return plan_has_path(v.input)
-	case ^Plan_Distinct:
-		return plan_has_path(v.input)
-	case ^Plan_Slice:
-		return plan_has_path(v.input)
-	case ^Plan_Extend:
-		return plan_has_path(v.input)
-	case ^Plan_Materialized:
-		return plan_has_path(v.input)
-	case ^Plan_Graph_Bind:
-		// A nested GRAPH clause has bound its own graph already, and a
-		// path inside it reads that one. Whether the *enclosing* clause
-		// must enumerate is not a question its subtree can answer, so it
-		// answers no — for the same reason plan_matches_triples does.
-		return false
-	case ^Plan_Group:
-		return plan_has_path(v.input)
-	case ^Plan_Order:
-		return plan_has_path(v.input)
 	case ^Plan_Union:
 		return plan_has_path(v.left) || plan_has_path(v.right)
 	case ^Plan_Join:
 		return plan_has_path(v.left) || plan_has_path(v.right)
+	case ^Plan_BGP,
+	     ^Plan_NPS,
+	     ^Plan_Nothing,
+	     ^Plan_Unit,
+	     ^Plan_Table,
+	     ^Plan_Graph_Scan,
+	     ^Plan_Filter,
+	     ^Plan_Project,
+	     ^Plan_Distinct,
+	     ^Plan_Slice,
+	     ^Plan_Extend,
+	     ^Plan_Materialized,
+	     ^Plan_Graph_Bind,
+	     ^Plan_Group,
+	     ^Plan_Order,
+	     ^Plan_Left_Join,
+	     ^Plan_Minus:
+		return false
+	}
+	return false
+}
+
+// plan_projects reports whether a GRAPH ?g body holds a subquery whose
+// solutions reach the clause's own join — that is, a projection that is
+// not behind a nested GRAPH clause or on the right of a MINUS. Either of
+// those answers for itself: a nested clause binds and reports its own
+// graph, and a MINUS's right side never contributes a binding. See the
+// GRAPH case in plan_build.
+@(private = "file")
+plan_projects :: proc(p: Plan) -> bool {
+	switch v in p {
+	case ^Plan_Project:
+		return true
+	case ^Plan_BGP,
+	     ^Plan_Nothing,
+	     ^Plan_Unit,
+	     ^Plan_Table,
+	     ^Plan_Graph_Scan,
+	     ^Plan_NPS,
+	     ^Plan_Path,
+	     ^Plan_Graph_Bind:
+		return false
+	case ^Plan_Filter:
+		return plan_projects(v.input)
+	case ^Plan_Distinct:
+		return plan_projects(v.input)
+	case ^Plan_Slice:
+		return plan_projects(v.input)
+	case ^Plan_Extend:
+		return plan_projects(v.input)
+	case ^Plan_Materialized:
+		return plan_projects(v.input)
+	case ^Plan_Group:
+		return plan_projects(v.input)
+	case ^Plan_Order:
+		return plan_projects(v.input)
+	case ^Plan_Union:
+		return plan_projects(v.left) || plan_projects(v.right)
+	case ^Plan_Join:
+		return plan_projects(v.left) || plan_projects(v.right)
 	case ^Plan_Left_Join:
-		return plan_has_path(v.left) || plan_has_path(v.right)
+		return plan_projects(v.left) || plan_projects(v.right)
 	case ^Plan_Minus:
-		return plan_has_path(v.left)
+		return plan_projects(v.left)
 	}
 	return false
 }
@@ -1565,14 +1631,22 @@ probe_safe_under :: proc(b: ^Plan_Builder, p: Plan, bindable: []bool) -> bool {
 // plan_matches_triples reports whether a sub-plan has a triple pattern
 // anywhere in it — that is, whether anything in it carries the graph
 // position and can bind a GRAPH variable by matching.
+//
+// A graph scan counts. Below a GRAPH ?g clause and outside any nested one,
+// the only scans are those plan building put in front of a path pattern
+// (the Alg_Path case of plan_build), and each binds this clause's graph
+// slot exactly as a triple pattern would.
 @(private = "file")
 plan_matches_triples :: proc(p: Plan) -> bool {
 	switch v in p {
 	case ^Plan_BGP:
 		return len(v.triples) > 0
-	case ^Plan_Nothing, ^Plan_Unit, ^Plan_Table, ^Plan_Graph_Scan, ^Plan_NPS, ^Plan_Path:
+	case ^Plan_Graph_Scan:
+		return true
+	case ^Plan_Nothing, ^Plan_Unit, ^Plan_Table, ^Plan_NPS, ^Plan_Path:
 		// A path operator reads the graph position instead of binding it,
-		// so it cannot carry a GRAPH variable — see plan_has_path.
+		// so it cannot carry a GRAPH variable by itself — see
+		// plan_has_path.
 		return false
 	case ^Plan_Filter:
 		return plan_matches_triples(v.input)

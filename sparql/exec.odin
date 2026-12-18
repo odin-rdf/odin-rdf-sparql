@@ -1081,7 +1081,8 @@ replay_next :: proc(e: ^Exec, at: int) -> (row: []record.Term_ID, ok: bool) {
 
 // graph_scan_next yields each named graph once. It reads every quad to
 // do it, which is the cost of the store having no way to be asked what
-// graphs it holds; the seen-set keeps the answer a set.
+// graphs it holds; the seen-set keeps the answer a set. A slot bound
+// before it starts is answered by one probe instead (below).
 @(private = "file")
 graph_scan_next :: proc(
 	e: ^Exec,
@@ -1092,6 +1093,23 @@ graph_scan_next :: proc(
 ) {
 	node := &e.nodes[at]
 	if !node.iter_open[0] {
+		// The slot may already be bound — by a VALUES row, by an
+		// enclosing solution, or, in front of a path, by the triple
+		// patterns of the same GRAPH body — and then the one graph it
+		// names is the whole answer if it exists. That is one probe, where
+		// reading every quad to meet it would cost a scan of the store
+		// per path run.
+		current := e.work[node.graph_slot]
+		if current != UNBOUND {
+			if node.started {
+				return nil, false
+			}
+			node.started = true
+			if !graph_exists(e, current) {
+				return nil, false
+			}
+			return e.work, true
+		}
 		node.iters[0] = match_open(e, MATCH_ALL)
 		node.iter_open[0] = true
 	}
@@ -1113,20 +1131,24 @@ graph_scan_next :: proc(
 			continue
 		}
 		node.graph_seen[graph] = true
-		// The slot may already be bound — by a VALUES row, or by an
-		// enclosing solution — in which case this graph only counts if it
-		// agrees.
-		current := e.work[node.graph_slot]
-		if current != UNBOUND {
-			if current != graph {
-				continue
-			}
-			return e.work, true
-		}
 		e.work[node.graph_slot] = graph
 		append(&node.set_slots, node.graph_slot)
 		return e.work, true
 	}
+}
+
+// graph_exists reports whether a named graph holds any fact this query
+// may read. A term the engine named itself is in no graph, and its id is
+// in a space the store must never be shown. (The default graph cannot be
+// asked about: its stored id is UNBOUND, so no bound slot names it.)
+@(private = "file")
+graph_exists :: proc(e: ^Exec, graph: record.Term_ID) -> bool {
+	if is_synthetic(graph) {
+		return false
+	}
+	it := match_open(e, Match_Pattern{WILDCARD, WILDCARD, WILDCARD, graph})
+	_, found := match_next(e, &it)
+	return found
 }
 
 // **The budget's other tick lives in these three** (SPARQL-T-0053).
@@ -2430,7 +2452,13 @@ path_in_nodes :: proc(
 
 // path_graph_id is the graph a path evaluates in. A variable here is
 // always bound by the time a path runs: plan building puts a graph scan
-// above any GRAPH ?g body that holds one (see plan_has_path).
+// directly in front of every path pattern under GRAPH ?g, as the left
+// side of a join whose right side is the path (the Alg_Path case of
+// plan_build), so whatever the body around it is and however it is run —
+// inline, collected before the query, inside an EXISTS — the scan has
+// bound the slot before the path is started. It used to sit above the
+// clause's body instead, which a body collected on its own did not see
+// (graph_path_test.odin).
 @(private = "file")
 path_graph_id :: proc(e: ^Exec, ref: Plan_Ref) -> record.Term_ID {
 	if !plan_ref_is_var(ref) {
