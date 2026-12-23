@@ -1392,9 +1392,8 @@ plan_has_path :: proc(p: Plan) -> bool {
 // slot, with whichever graphs the solution holds in.
 //
 // collected says the plan's solutions are read out of its rows and stored
-// (Plan_Materialized), which is what lets a subquery answer for every
-// graph in one pass. Anywhere else its row hides variables the working
-// row still holds, so it is collected, graph by graph.
+// (Plan_Materialized), and then a subquery in it answers for every graph in
+// one pass. Anywhere else one is collected, graph by graph.
 @(private = "file")
 graph_bind :: proc(b: ^Plan_Builder, p: Plan, slot: int, collected := false) -> Plan {
 	if _, is_nothing := p.(^Plan_Nothing); is_nothing {
@@ -1537,8 +1536,7 @@ graph_scan_join :: proc(b: ^Plan_Builder, slot: int, right: Plan) -> Plan {
 
 // graph_each evaluates a plan once per named graph, which is §18.5 as
 // written: for a LIMIT and a group because one answer per graph is what
-// they mean, and for a subquery's projection because its solutions have
-// to be merged into the row rather than replace it (see graph_bind).
+// they mean, and for a subquery that is not collected already.
 @(private = "file")
 graph_each :: proc(b: ^Plan_Builder, p: Plan, slot: int) -> Plan {
 	node := new(Plan_Materialized, b.allocator)
@@ -1780,7 +1778,7 @@ join_plans :: proc(b: ^Plan_Builder, left, right: Plan) -> (p: Plan, ok: bool) {
 //
 // So a right side is correlated only when it is built from patterns
 // (basic graph patterns, unions and joins of them, inline tables), plus
-// filters whose variables their own input binds. Anything else —
+// filters whose variables their own input always binds. Anything else —
 // OPTIONAL, MINUS, BIND, a subquery's projection — is materialized and
 // merged. See probe_safe.
 @(private = "file")
@@ -1797,8 +1795,10 @@ scoped :: proc(b: ^Plan_Builder, p: Plan) -> Plan {
 // sub-plan computes. A pure pattern is safe: matching with a binding
 // already in place yields exactly the solutions that matching without it
 // and then filtering would. A filter is safe only if every variable it
-// mentions is one its own input binds — otherwise the enclosing
-// bindings are the difference between a type error and a value.
+// mentions is one its own input binds in every solution — otherwise the
+// enclosing bindings are the difference between a type error and a value.
+// One branch of a UNION binding it is not enough: the other branch's
+// solutions would be filtered on the enclosing binding.
 //
 // Its own input, and not the sub-plan as a whole, because that is where
 // the filter is evaluated. The two differ for `GRAPH ?g { … FILTER(… ?g …)
@@ -1814,10 +1814,10 @@ probe_safe :: proc(b: ^Plan_Builder, p: Plan) -> bool {
 		// runs, so a binding narrows the answer without redefining it.
 		return true
 	case ^Plan_Filter:
-		bindable := make([]bool, var_slots_count(b.slots), context.temp_allocator)
-		plan_bindable(v.input, bindable)
+		bound := make([]bool, var_slots_count(b.slots), context.temp_allocator)
+		plan_always_binds(v.input, bound)
 		for condition in v.conditions {
-			if !expr_within(b.slots, condition, bindable) {
+			if !expr_within(b.slots, condition, bound) {
 				return false
 			}
 		}
@@ -1846,93 +1846,63 @@ probe_safe :: proc(b: ^Plan_Builder, p: Plan) -> bool {
 	return false
 }
 
-// plan_bindable marks the slots a sub-plan can bind on its own.
+// plan_always_binds marks the slots that every solution of a sub-plan
+// binds. It answers for the operators probe_safe accepts and marks nothing
+// for the rest, which are refused whatever a filter above them mentions.
 @(private = "file")
-plan_bindable :: proc(p: Plan, out: []bool) {
-	switch v in p {
+plan_always_binds :: proc(p: Plan, out: []bool) {
+	mark :: proc(out: []bool, slot: int) {
+		if slot >= 0 && slot < len(out) {
+			out[slot] = true
+		}
+	}
+	#partial switch v in p {
+	case ^Plan_Nothing:
+		// It has no solution that leaves one unbound.
+		for &slot in out {
+			slot = true
+		}
 	case ^Plan_BGP:
 		for triple in v.triples {
 			for position in triple {
-				if plan_ref_is_var(position) && position.slot < len(out) {
-					out[position.slot] = true
+				mark(out, position.slot)
+			}
+		}
+	case ^Plan_NPS:
+		mark(out, v.subject.slot)
+		mark(out, v.object.slot)
+	case ^Plan_Path:
+		mark(out, v.subject.slot)
+		mark(out, v.object.slot)
+	case ^Plan_Table:
+		columns: for slot, column in v.slots {
+			for row in v.rows {
+				// UNDEF, as opposed to a term the store does not hold,
+				// which is a binding like any other.
+				if column >= len(row) || (!row[column].bound && !row[column].absent) {
+					continue columns
 				}
 			}
-		}
-	case ^Plan_Table:
-		for slot in v.slots {
-			if slot >= 0 && slot < len(out) {
-				out[slot] = true
-			}
-		}
-	case ^Plan_Nothing, ^Plan_Unit:
-	case ^Plan_NPS:
-		for position in ([2]Plan_Ref{v.subject, v.object}) {
-			if plan_ref_is_var(position) && position.slot < len(out) {
-				out[position.slot] = true
-			}
-		}
-	case ^Plan_Path:
-		for end in ([2]Plan_Path_End{v.subject, v.object}) {
-			if end.slot >= 0 && end.slot < len(out) {
-				out[end.slot] = true
-			}
+			mark(out, slot)
 		}
 	case ^Plan_Graph_Scan:
-		if v.slot >= 0 && v.slot < len(out) {
-			out[v.slot] = true
-		}
+		mark(out, v.slot)
 	case ^Plan_Graph_Bind:
-		plan_bindable(v.input, out)
-		if v.slot >= 0 && v.slot < len(out) {
-			out[v.slot] = true
-		}
+		plan_always_binds(v.input, out)
+		mark(out, v.slot)
 	case ^Plan_Filter:
-		plan_bindable(v.input, out)
-	case ^Plan_Distinct:
-		plan_bindable(v.input, out)
-	case ^Plan_Slice:
-		plan_bindable(v.input, out)
-	case ^Plan_Materialized:
-		plan_bindable(v.input, out)
-	case ^Plan_Order:
-		plan_bindable(v.input, out)
-	case ^Plan_Group:
-		// A group's solution is its keys and its aggregates, and nothing
-		// its input bound — aggregation collapses the solutions it saw.
-		for key in v.keys {
-			if key.slot >= 0 && key.slot < len(out) {
-				out[key.slot] = true
-			}
-		}
-		for aggregate in v.aggregates {
-			if aggregate.slot >= 0 && aggregate.slot < len(out) {
-				out[aggregate.slot] = true
-			}
-		}
-	case ^Plan_Project:
-		for slot in v.slots {
-			if slot >= 0 && slot < len(out) {
-				out[slot] = true
-			}
-		}
-	case ^Plan_Extend:
-		plan_bindable(v.input, out)
-		for slot in v.slots {
-			if slot >= 0 && slot < len(out) {
-				out[slot] = true
-			}
-		}
-	case ^Plan_Union:
-		plan_bindable(v.left, out)
-		plan_bindable(v.right, out)
+		plan_always_binds(v.input, out)
 	case ^Plan_Join:
-		plan_bindable(v.left, out)
-		plan_bindable(v.right, out)
-	case ^Plan_Left_Join:
-		plan_bindable(v.left, out)
-		plan_bindable(v.right, out)
-	case ^Plan_Minus:
-		plan_bindable(v.left, out)
+		plan_always_binds(v.left, out)
+		plan_always_binds(v.right, out)
+	case ^Plan_Union:
+		left := make([]bool, len(out), context.temp_allocator)
+		right := make([]bool, len(out), context.temp_allocator)
+		plan_always_binds(v.left, left)
+		plan_always_binds(v.right, right)
+		for &slot, i in out {
+			slot = slot || (left[i] && right[i])
+		}
 	}
 }
 

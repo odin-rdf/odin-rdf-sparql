@@ -174,11 +174,26 @@ Exec_Node :: struct {
 	merge_value: record.Term_ID,
 	merge_have:  bool,
 
-	// Project: the slots kept, and the row handed out (the working row
-	// must not be masked in place — a basic graph pattern below reads it
-	// back when it backtracks).
-	keep:   []bool,
-	masked: []record.Term_ID,
+	// Project: the slots kept. What it hands out depends on who reads it.
+	//
+	// Operators above a subquery go on from the working row — a join runs
+	// its right side on it, an EXISTS is asked in it — so what the subquery
+	// does not project has to be gone from there and not only from the row
+	// handed up. It cannot simply be erased, because a basic graph pattern
+	// below reads its bindings back when it backtracks. So the subquery's
+	// own bindings are put away in `saved` while a solution of it is out
+	// (`out`), and put back when it is asked for the next.
+	//
+	// `detached` is the projection nothing goes on from: the query's own,
+	// and one that is read straight into a Materialized node's rows. It
+	// hands out a masked copy and leaves the working row alone.
+	//
+	// masked is that copy, or, for one that is not detached, the bindings
+	// the subquery was entered with, which are what its hidden slots show.
+	keep:     []bool,
+	masked:   []record.Term_ID,
+	detached: bool,
+	out:      bool,
 
 	// Distinct
 	seen: map[string]bool,
@@ -523,6 +538,7 @@ exec_init :: proc(
 		append(&e.exists_roots, build_node(e, sub))
 	}
 	e.root = build_node(e, plan)
+	detach_project(e, e.root)
 	// The walk never needs more frames than there are nodes, and a
 	// nested EXISTS walk shares the stack with the walk that asked for
 	// it — hence the doubling rather than a fresh allocation per call.
@@ -680,6 +696,7 @@ build_node :: proc(e: ^Exec, plan: Plan) -> int {
 			node.keep[slot] = true
 		}
 		node.masked = make([]record.Term_ID, e.width, e.allocator)
+		node.saved = make([]record.Term_ID, e.width, e.allocator)
 	case ^Plan_Distinct:
 		node.kind = .Distinct
 		node.input = build_node(e, v.input)
@@ -743,6 +760,7 @@ build_node :: proc(e: ^Exec, plan: Plan) -> int {
 	case ^Plan_Materialized:
 		node.kind = .Materialized
 		node.input = build_node(e, v.input)
+		detach_project(e, node.input)
 		node.recollect = v.correlated
 		if v.correlated {
 			// The bindings it collects inside, to put back once it has. See
@@ -793,6 +811,21 @@ build_node :: proc(e: ^Exec, plan: Plan) -> int {
 	node.subtree_start = start
 	append(&e.nodes, node)
 	return len(e.nodes) - 1
+}
+
+// detach_project marks the projection a solution leaves a plan through, if
+// it has one, as one whose working row nobody goes on from (see
+// Exec_Node.detached). DISTINCT and LIMIT read only the row they are
+// handed, so it may sit below those.
+@(private = "file")
+detach_project :: proc(e: ^Exec, root: int) {
+	at := root
+	for e.nodes[at].kind == .Distinct || e.nodes[at].kind == .Slice {
+		at = e.nodes[at].input
+	}
+	if e.nodes[at].kind == .Project {
+		e.nodes[at].detached = true
+	}
 }
 
 // bind_bound_slots allocates the per-depth record of what a matching
@@ -997,6 +1030,27 @@ start_child :: proc(e: ^Exec, at: int) -> int {
 		return node.input
 	case .Left_Join, .Join:
 		return node.input if node.phase == .Need_Left else node.right
+	case .Extend:
+		// What this bound for the last solution is not in scope below it,
+		// and there it can be read: a MINUS there may use the same name.
+		if node.started {
+			for slot in node.bind_slots {
+				e.work[slot] = UNBOUND
+			}
+		}
+		node.started = true
+	case .Project:
+		if node.detached {
+			return node.input
+		}
+		if !node.started {
+			node.started = true
+			copy(node.masked, e.work)
+		}
+		if node.out {
+			node.out = false
+			copy(e.work, node.saved)
+		}
 	case .Materialized:
 		// A materialized node has an input, but only so collect_all knows
 		// what to run. During the query it is a source: descending into
@@ -1328,13 +1382,27 @@ consume :: proc(
 	node := &e.nodes[at]
 	#partial switch node.kind {
 	case .Project:
+		if node.detached {
+			if !have {
+				return nil, false, -1
+			}
+			for value, slot in row {
+				node.masked[slot] = value if node.keep[slot] else UNBOUND
+			}
+			return node.masked, true, -1
+		}
 		if !have {
+			copy(e.work, node.masked)
 			return nil, false, -1
 		}
-		for value, slot in row {
-			node.masked[slot] = value if node.keep[slot] else UNBOUND
+		node.out = true
+		copy(node.saved, e.work)
+		for keep, slot in node.keep {
+			if !keep {
+				e.work[slot] = node.masked[slot]
+			}
 		}
-		return node.masked, true, -1
+		return e.work, true, -1
 
 	case .Distinct:
 		if !have {
@@ -1357,6 +1425,10 @@ consume :: proc(
 			return nil, false, node.input
 		}
 		if node.length >= 0 && node.emitted >= node.length {
+			// The input is stopped short of its end, and what it had bound
+			// has to be released here: left for whichever reset comes next,
+			// the slots would by then be someone else's.
+			node_reset(e, node.input)
 			return nil, false, -1
 		}
 		node.emitted += 1
@@ -1380,22 +1452,11 @@ consume :: proc(
 		e.expr.row = row
 		expr_context_new_solution(&e.expr)
 		for slot, i in node.bind_slots {
-			// Release the previous solution's value first: the slot
-			// belongs to this operator, so nothing below it will.
+			// An expression that errors leaves its variable unbound.
 			e.work[slot] = UNBOUND
 			value := expr_eval(&e.expr, node.bind_exprs[i])
 			if id, bindable := bindable_id(e, value); bindable {
 				e.work[slot] = id
-			}
-			// A projection below hands out a masked *copy* of the working
-			// row, so a binding written only into the working row would
-			// not be in the solution this operator returns — which is what
-			// `{ SELECT ?v {…} } BIND(… AS ?i)` is: an Extend directly over
-			// a subquery. Both have to carry it: the copy is what the
-			// consumer reads, the working row is what an enclosing pattern
-			// probes with and what the next binding here reads.
-			if raw_data(row) != raw_data(e.work) && slot < len(row) {
-				row[slot] = e.work[slot]
 			}
 			expr_context_release(&e.expr)
 		}
@@ -2020,6 +2081,7 @@ node_reset :: proc(e: ^Exec, at: int) {
 		node.depth = 0
 		node.phase = .Need_Left
 		node.matched = false
+		node.out = false
 		node.row_at = 0
 		node.skipped = 0
 		node.emitted = 0
