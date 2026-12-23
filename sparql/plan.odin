@@ -359,10 +359,11 @@ Plan_Table :: struct {
 // It exists for the case the ordinary mechanism cannot cover. `GRAPH ?g
 // { P }` normally needs no operator of its own: the graph position of
 // every triple pattern in P becomes ?g's slot, and matching binds it.
-// But when P matches no triples at all — `GRAPH ?g {}`, or a GRAPH whose
-// body is only a VALUES block — there is nothing to carry the binding,
-// and the clause still ranges over the graphs. Then the graphs have to
-// be enumerated.
+// But where P reaches a solution without matching a triple — `GRAPH ?g
+// {}`, a VALUES block, an OPTIONAL with nothing on its left — there is
+// nothing to carry the binding, and the clause still ranges over the
+// graphs. Then the graphs have to be enumerated, at that place in P and
+// not around the whole of it. See graph_bind, which decides where.
 //
 // It also goes directly in front of every property path under GRAPH ?g,
 // because a path reads the graph rather than binding it (see the Alg_Path
@@ -371,8 +372,9 @@ Plan_Table :: struct {
 // not a scan.
 //
 // The store cannot be asked for its graphs, so this scans everything and
-// keeps the distinct graph IDs. That is the third store-evidence item
-// for SPARQL-T-0019: a dataset's list of named graphs is something a
+// keeps the distinct graph IDs. The first one of a query to run to its end
+// does so for all of them (Exec.graphs). That is the third store-evidence
+// item for SPARQL-T-0019: a dataset's list of named graphs is something a
 // query engine asks for constantly and the match interface cannot
 // answer.
 Plan_Graph_Scan :: struct {
@@ -512,11 +514,12 @@ Plan_Order :: struct {
 // of the enclosing bindings: MINUS's right side, and a subquery, whose
 // variables are scoped to itself.
 // correlated inverts the "once" for the one case that needs it: a
-// blocking operator under GRAPH ?g, which has to be evaluated afresh for
-// each graph. Then the sub-plan is still collected — its solutions are
-// still merged into the enclosing row rather than replacing it, which is
-// what keeps ?g bound through a subquery's projection — but the
-// collection happens per enclosing solution instead of once.
+// LIMIT, a group or a subquery under GRAPH ?g, which has to be evaluated
+// afresh for each graph (graph_each). Then the sub-plan is still
+// collected — its solutions are still merged into the enclosing row
+// rather than replacing it, which is what keeps ?g bound through a
+// subquery's projection — but the collection happens per enclosing
+// solution instead of once.
 Plan_Materialized :: struct {
 	input:      Plan,
 	correlated: bool,
@@ -715,8 +718,15 @@ exists_register :: proc(b: ^Plan_Builder, node: ^Exists_Expr) -> (index: int, ok
 	if !built {
 		return -1, false
 	}
+	root := scoped(b, sub)
+	if plan_ref_is_var(b.graph) {
+		// The test runs inside a solution of the clause, so its graph is
+		// bound; what the pattern collects beforehand has to say which
+		// graph each of its solutions is for.
+		root = graph_settle(b, root, b.graph.slot)
+	}
 	append(&b.exists_nodes, node)
-	append(&b.exists_plans, scoped(b, sub))
+	append(&b.exists_plans, root)
 	return len(b.exists_nodes) - 1, true
 }
 
@@ -756,6 +766,13 @@ plan_build :: proc(b: ^Plan_Builder, a: Algebra) -> (p: Plan, ok: bool) {
 		project.slots = make([dynamic]int, b.allocator)
 		for variable in v.vars {
 			append(&project.slots, var_slot(b.slots, variable.name))
+		}
+		if plan_ref_is_var(b.graph) {
+			// A subquery under GRAPH ?g is evaluated in that clause's graph,
+			// so which graph a solution was found in is part of it, although
+			// the query cannot name it: a MINUS or a join above has to match
+			// it against its own.
+			append(&project.slots, b.graph.slot)
 		}
 		project.input = input
 		return project, true
@@ -897,54 +914,10 @@ plan_build :: proc(b: ^Plan_Builder, a: Algebra) -> (p: Plan, ok: bool) {
 		inner_slot := fresh_internal_slot(b.slots)
 		b.graph = Plan_Ref{slot = inner_slot, id = UNBOUND}
 		inner := plan_build(b, v.input) or_return
-		body := inner
-		if !plan_matches_triples(inner) {
-			// Nothing in the body carries the graph position — `GRAPH ?g
-			// {}`, or a body that is only a VALUES block — so there is
-			// nothing to enumerate the graphs by matching, and the clause
-			// still ranges over them. Then they are enumerated.
-			scan := new(Plan_Graph_Scan, b.allocator)
-			scan.slot = inner_slot
-			node := new(Plan_Join, b.allocator)
-			node.left = scan
-			node.right = scoped(b, inner)
-			body = node
-		} else if plan_blocks(inner) || plan_projects(inner) {
-			// A blocking operator under GRAPH ?g has to run once per
-			// graph, and having the triple patterns carry the graph
-			// position does not achieve that: the pattern would match
-			// every graph and the group or the sort would collapse them
-			// into one answer. So the graphs are enumerated and the body
-			// is run against each.
-			//
-			// A subquery has to as well, blocking or not: its projection
-			// keeps the query variables it names and masks the engine's
-			// graph slot with the rest, so run inline its solutions would
-			// reach Plan_Graph_Bind with no graph and ?g would come back
-			// unbound.
-			//
-			// It is materialized *correlated*: collected once per graph
-			// rather than once per query. Collecting is what makes the
-			// body's solutions merge into the enclosing row instead of
-			// replacing it — a subquery projects its own variables and
-			// nothing else, so its rows would otherwise arrive with the
-			// graph masked back out. The trade is deliberate and narrow:
-			// the body's own variables are correlated too, which a
-			// subquery's scoping says they should not be, and the
-			// alternative is a wrong answer for every query of this shape.
-			scan := new(Plan_Graph_Scan, b.allocator)
-			scan.slot = inner_slot
-			collected := new(Plan_Materialized, b.allocator)
-			collected.input = inner
-			collected.correlated = true
-			node := new(Plan_Join, b.allocator)
-			node.left = scan
-			node.right = collected
-			body = node
-		}
-		// A path operator in the body needs no case here: plan building
-		// put a graph scan directly in front of it (the Alg_Path case), so
-		// it binds the graph slot the way a triple pattern does.
+		// The triple patterns of the body enumerate the graphs by matching
+		// in that slot. graph_bind sees to every part of the body that
+		// matches none, or that has to be answered one graph at a time.
+		body := graph_bind(b, inner, inner_slot)
 		bind := new(Plan_Graph_Bind, b.allocator)
 		bind.slot = ref.slot
 		bind.graph = inner_slot
@@ -1387,88 +1360,333 @@ plan_has_path :: proc(p: Plan) -> bool {
 	return false
 }
 
-// plan_projects reports whether a GRAPH ?g body holds a subquery whose
-// solutions reach the clause's own join — that is, a projection that is
-// not behind a nested GRAPH clause or on the right of a MINUS. Either of
-// those answers for itself: a nested clause binds and reports its own
-// graph, and a MINUS's right side never contributes a binding. See the
-// GRAPH case in plan_build.
+// --- GRAPH ?g --------------------------------------------------------
+//
+// §18.5 evaluates the body of `GRAPH ?g { P }` once per named graph and
+// joins each graph's solutions with ?g bound to it. The engine runs P
+// once instead, over all the graphs together, with the graph in a slot
+// like any other binding: a triple pattern binds it by matching, and the
+// joins above compare it. That is the same answer only while two things
+// hold of P, and it is wrong without a sound where they do not:
+//
+//   - **Every solution says which graph it is for.** One that was reached
+//     without matching a triple does not: OPTIONAL's unextended solution
+//     when there was nothing on its left, a VALUES row, a BIND, `{}`. Such
+//     a solution holds in every graph, and has to come back once for each.
+//   - **No operator collapses solutions of different graphs.** A LIMIT
+//     and a group do: one LIMIT is not one LIMIT per graph.
+//
+// The procedures below restore both, by putting a Plan_Graph_Scan where
+// the graph is missing — and nowhere else, so a body of triple patterns
+// is planned as if none of this were here. They run once over the
+// finished body, because where a scan is needed depends on what is beside
+// it: a VALUES block joined with a pattern takes the graph from the
+// pattern, and the same block in a UNION's branch has to be given one.
+//
+// graph_bind is the one that does the work: after it, every solution of
+// the plan binds the slot. graph_settle is for a plan whose graph is
+// bound around it, and only has to look at what is *collected* below,
+// which is evaluated before the query runs and with nothing bound.
+
+// graph_bind rewrites a body so that every solution of it binds the graph
+// slot, with whichever graphs the solution holds in.
+//
+// collected says the plan's solutions are read out of its rows and stored
+// (Plan_Materialized), which is what lets a subquery answer for every
+// graph in one pass. Anywhere else its row hides variables the working
+// row still holds, so it is collected, graph by graph.
 @(private = "file")
-plan_projects :: proc(p: Plan) -> bool {
+graph_bind :: proc(b: ^Plan_Builder, p: Plan, slot: int, collected := false) -> Plan {
+	if _, is_nothing := p.(^Plan_Nothing); is_nothing {
+		return p
+	}
+	if graph_free(p, slot) {
+		// The same solutions in every graph, so they are computed once
+		// where they can be and paired with each.
+		if _, is_unit := p.(^Plan_Unit); is_unit {
+			plan_destroy(p, b.allocator)
+			return graph_scan(b, slot)
+		}
+		return graph_scan_join(b, slot, scoped(b, p))
+	}
 	switch v in p {
-	case ^Plan_Project:
-		return true
 	case ^Plan_BGP,
+	     ^Plan_NPS,
 	     ^Plan_Nothing,
 	     ^Plan_Unit,
 	     ^Plan_Table,
 	     ^Plan_Graph_Scan,
+	     ^Plan_Graph_Bind:
+	// Free of the slot, and answered above, or a pattern that binds it.
+	case ^Plan_Path:
+		// Reads the graph instead of binding it. Plan building puts a scan
+		// in front of every one (the Alg_Path case of plan_build), so what
+		// is met here is that join and never the path by itself.
+		return graph_scan_join(b, slot, p)
+	case ^Plan_Filter:
+		v.input = graph_bind(b, v.input, slot)
+	case ^Plan_Extend:
+		v.input = graph_bind(b, v.input, slot)
+	case ^Plan_Union:
+		v.left = graph_bind(b, v.left, slot)
+		v.right = graph_bind(b, v.right, slot)
+	case ^Plan_Left_Join:
+		v.left = graph_bind(b, v.left, slot)
+		v.right = graph_settle(b, v.right, slot)
+	case ^Plan_Minus:
+		v.left = graph_bind(b, v.left, slot)
+		v.right = graph_settle(b, v.right, slot)
+	case ^Plan_Join:
+		if !graph_binds(v.left, slot) && graph_open(v.left, slot) && graph_binds(v.right, slot) {
+			// `VALUES ?s { … } ?s ?p ?o`: the right side supplies the graph.
+			v.left = graph_settle(b, v.left, slot)
+			v.right = graph_bind(b, v.right, slot)
+		} else {
+			v.left = graph_bind(b, v.left, slot)
+			v.right = graph_settle(b, v.right, slot)
+		}
+	case ^Plan_Materialized:
+		v.input = graph_bind(b, v.input, slot, collected = true)
+	case ^Plan_Distinct:
+		if !graph_binds(p, slot, collected) {
+			return graph_each(b, p, slot)
+		}
+		v.input = graph_bind(b, v.input, slot, collected)
+	case ^Plan_Project:
+		if !graph_binds(p, slot, collected) {
+			return graph_each(b, p, slot)
+		}
+		v.input = graph_bind(b, v.input, slot, collected)
+	case ^Plan_Order:
+		if !graph_binds(p, slot, collected) {
+			return graph_each(b, p, slot)
+		}
+		v.input = graph_bind(b, v.input, slot, collected)
+	case ^Plan_Slice, ^Plan_Group:
+		return graph_each(b, p, slot)
+	}
+	return p
+}
+
+// graph_settle rewrites a plan that runs inside a solution whose graph is
+// already bound — the right side of a join, an OPTIONAL or an EXISTS — or
+// one that needs none (graph_open). Whatever runs in place sees the
+// binding. What is collected does not, so it has to bind the graph itself.
+@(private = "file")
+graph_settle :: proc(b: ^Plan_Builder, p: Plan, slot: int) -> Plan {
+	if graph_free(p, slot) {
+		return p
+	}
+	switch v in p {
+	case ^Plan_BGP,
 	     ^Plan_NPS,
 	     ^Plan_Path,
+	     ^Plan_Nothing,
+	     ^Plan_Unit,
+	     ^Plan_Table,
+	     ^Plan_Graph_Scan,
 	     ^Plan_Graph_Bind:
-		return false
-	case ^Plan_Filter:
-		return plan_projects(v.input)
-	case ^Plan_Distinct:
-		return plan_projects(v.input)
-	case ^Plan_Slice:
-		return plan_projects(v.input)
-	case ^Plan_Extend:
-		return plan_projects(v.input)
 	case ^Plan_Materialized:
-		return plan_projects(v.input)
+		if !v.correlated {
+			return graph_bind(b, p, slot)
+		}
+	case ^Plan_Filter:
+		v.input = graph_settle(b, v.input, slot)
+	case ^Plan_Extend:
+		v.input = graph_settle(b, v.input, slot)
+	case ^Plan_Project:
+		v.input = graph_settle(b, v.input, slot)
+	case ^Plan_Distinct:
+		v.input = graph_settle(b, v.input, slot)
+	case ^Plan_Slice:
+		v.input = graph_settle(b, v.input, slot)
 	case ^Plan_Group:
-		return plan_projects(v.input)
+		v.input = graph_settle(b, v.input, slot)
 	case ^Plan_Order:
-		return plan_projects(v.input)
+		v.input = graph_settle(b, v.input, slot)
 	case ^Plan_Union:
-		return plan_projects(v.left) || plan_projects(v.right)
+		v.left = graph_settle(b, v.left, slot)
+		v.right = graph_settle(b, v.right, slot)
 	case ^Plan_Join:
-		return plan_projects(v.left) || plan_projects(v.right)
+		v.left = graph_settle(b, v.left, slot)
+		v.right = graph_settle(b, v.right, slot)
 	case ^Plan_Left_Join:
-		return plan_projects(v.left) || plan_projects(v.right)
+		v.left = graph_settle(b, v.left, slot)
+		v.right = graph_settle(b, v.right, slot)
 	case ^Plan_Minus:
-		return plan_projects(v.left)
+		v.left = graph_settle(b, v.left, slot)
+		v.right = graph_settle(b, v.right, slot)
+	}
+	return p
+}
+
+@(private = "file")
+graph_scan :: proc(b: ^Plan_Builder, slot: int) -> Plan {
+	scan := new(Plan_Graph_Scan, b.allocator)
+	scan.slot = slot
+	return scan
+}
+
+@(private = "file")
+graph_scan_join :: proc(b: ^Plan_Builder, slot: int, right: Plan) -> Plan {
+	node := new(Plan_Join, b.allocator)
+	node.left = graph_scan(b, slot)
+	node.right = right
+	return node
+}
+
+// graph_each evaluates a plan once per named graph, which is §18.5 as
+// written: for a LIMIT and a group because one answer per graph is what
+// they mean, and for a subquery's projection because its solutions have
+// to be merged into the row rather than replace it (see graph_bind).
+@(private = "file")
+graph_each :: proc(b: ^Plan_Builder, p: Plan, slot: int) -> Plan {
+	node := new(Plan_Materialized, b.allocator)
+	node.input = graph_settle(b, p, slot)
+	node.correlated = true
+	return graph_scan_join(b, slot, node)
+}
+
+// graph_free reports whether a plan computes the same thing whatever
+// graph the clause is in: nothing in it matches in the slot. A nested
+// GRAPH clause is free of the one around it, its patterns matching in its
+// own graph. An EXISTS is taken not to be, since its pattern is not part
+// of the plan tree.
+@(private = "file")
+graph_free :: proc(p: Plan, slot: int) -> bool {
+	switch v in p {
+	case ^Plan_BGP:
+		return !bgp_matches_in(v, slot)
+	case ^Plan_NPS:
+		return v.graph.slot != slot
+	case ^Plan_Path:
+		return v.graph.slot != slot
+	case ^Plan_Graph_Scan:
+		return v.slot != slot
+	case ^Plan_Nothing, ^Plan_Unit, ^Plan_Table, ^Plan_Graph_Bind:
+		return true
+	case ^Plan_Filter:
+		return !exprs_have_exists(v.conditions[:]) && graph_free(v.input, slot)
+	case ^Plan_Extend:
+		return !exprs_have_exists(v.exprs[:]) && graph_free(v.input, slot)
+	case ^Plan_Project:
+		return graph_free(v.input, slot)
+	case ^Plan_Distinct:
+		return graph_free(v.input, slot)
+	case ^Plan_Slice:
+		return graph_free(v.input, slot)
+	case ^Plan_Materialized:
+		return graph_free(v.input, slot)
+	case ^Plan_Group:
+		for key in v.keys {
+			if expr_has_exists(key.expr) {
+				return false
+			}
+		}
+		for aggregate in v.aggregates {
+			if expr_has_exists(aggregate.agg.expr) {
+				return false
+			}
+		}
+		return graph_free(v.input, slot)
+	case ^Plan_Order:
+		for condition in v.conditions {
+			if expr_has_exists(condition.expr) {
+				return false
+			}
+		}
+		return graph_free(v.input, slot)
+	case ^Plan_Union:
+		return graph_free(v.left, slot) && graph_free(v.right, slot)
+	case ^Plan_Join:
+		return graph_free(v.left, slot) && graph_free(v.right, slot)
+	case ^Plan_Left_Join:
+		return !exprs_have_exists(v.conditions[:]) && graph_free(v.left, slot) && graph_free(v.right, slot)
+	case ^Plan_Minus:
+		return graph_free(v.left, slot) && graph_free(v.right, slot)
 	}
 	return false
 }
 
-// plan_blocks reports whether a sub-plan holds an operator whose answer
-// depends on having seen all of its input — which is what makes it wrong
-// to run once across several graphs. See the GRAPH case in plan_build.
+// graph_binds reports whether every solution of a plan binds the graph
+// slot as the plan stands, so that graph_bind would add no scan to it.
 @(private = "file")
-plan_blocks :: proc(p: Plan) -> bool {
+graph_binds :: proc(p: Plan, slot: int, collected := false) -> bool {
 	switch v in p {
-	case ^Plan_Group, ^Plan_Order:
+	case ^Plan_BGP:
+		return bgp_matches_in(v, slot)
+	case ^Plan_NPS:
+		return v.graph.slot == slot
+	case ^Plan_Graph_Scan:
+		return v.slot == slot
+	case ^Plan_Nothing:
 		return true
-	case ^Plan_BGP, ^Plan_Nothing, ^Plan_Unit, ^Plan_Table, ^Plan_Graph_Scan, ^Plan_NPS:
-		return false
-	case ^Plan_Path:
-		// The step sub-plan is evaluated inside the traversal, one frontier
-		// node at a time, so it is never re-run across graphs on its own.
+	case ^Plan_Unit, ^Plan_Table, ^Plan_Path, ^Plan_Graph_Bind, ^Plan_Slice, ^Plan_Group:
 		return false
 	case ^Plan_Filter:
-		return plan_blocks(v.input)
-	case ^Plan_Project:
-		return plan_blocks(v.input)
-	case ^Plan_Distinct:
-		return plan_blocks(v.input)
-	case ^Plan_Slice:
-		return plan_blocks(v.input)
+		return graph_binds(v.input, slot)
 	case ^Plan_Extend:
-		return plan_blocks(v.input)
+		return graph_binds(v.input, slot)
+	case ^Plan_Distinct:
+		return graph_binds(v.input, slot, collected)
+	case ^Plan_Project:
+		return collected && graph_binds(v.input, slot, collected)
+	case ^Plan_Order:
+		return collected && graph_binds(v.input, slot, collected)
 	case ^Plan_Materialized:
-		return plan_blocks(v.input)
-	case ^Plan_Graph_Bind:
-		return plan_blocks(v.input)
+		return !v.correlated && graph_binds(v.input, slot, collected = true)
 	case ^Plan_Union:
-		return plan_blocks(v.left) || plan_blocks(v.right)
+		return graph_binds(v.left, slot) && graph_binds(v.right, slot)
 	case ^Plan_Join:
-		return plan_blocks(v.left) || plan_blocks(v.right)
+		return graph_binds(v.left, slot) || (graph_open(v.left, slot) && graph_binds(v.right, slot))
 	case ^Plan_Left_Join:
-		return plan_blocks(v.left) || plan_blocks(v.right)
+		return graph_binds(v.left, slot)
 	case ^Plan_Minus:
-		return plan_blocks(v.left)
+		return graph_binds(v.left, slot)
+	}
+	return false
+}
+
+// graph_open reports whether every solution of a plan that leaves the
+// graph slot unbound is one that holds in every graph, so that a pattern
+// joined to it can supply the graph. `VALUES ?s { … }` is, and so is its
+// union with a triple pattern. An OPTIONAL with nothing on its left is
+// not: its unextended solution holds only where the right side matched
+// nothing.
+@(private = "file")
+graph_open :: proc(p: Plan, slot: int) -> bool {
+	if graph_free(p, slot) || graph_binds(p, slot) {
+		return true
+	}
+	#partial switch v in p {
+	case ^Plan_Filter:
+		return !exprs_have_exists(v.conditions[:]) && graph_open(v.input, slot)
+	case ^Plan_Extend:
+		return !exprs_have_exists(v.exprs[:]) && graph_open(v.input, slot)
+	case ^Plan_Union:
+		return graph_open(v.left, slot) && graph_open(v.right, slot)
+	case ^Plan_Join:
+		return graph_open(v.left, slot) && graph_open(v.right, slot)
+	}
+	return false
+}
+
+@(private = "file")
+bgp_matches_in :: proc(bgp: ^Plan_BGP, slot: int) -> bool {
+	for triple in bgp.triples {
+		if triple[QUAD_G].slot == slot {
+			return true
+		}
+	}
+	return false
+}
+
+@(private = "file")
+exprs_have_exists :: proc(exprs: []Expr) -> bool {
+	for e in exprs {
+		if expr_has_exists(e) {
+			return true
+		}
 	}
 	return false
 }
@@ -1562,7 +1780,7 @@ join_plans :: proc(b: ^Plan_Builder, left, right: Plan) -> (p: Plan, ok: bool) {
 //
 // So a right side is correlated only when it is built from patterns
 // (basic graph patterns, unions and joins of them, inline tables), plus
-// filters whose variables the subtree itself binds. Anything else —
+// filters whose variables their own input binds. Anything else —
 // OPTIONAL, MINUS, BIND, a subquery's projection — is materialized and
 // merged. See probe_safe.
 @(private = "file")
@@ -1579,17 +1797,15 @@ scoped :: proc(b: ^Plan_Builder, p: Plan) -> Plan {
 // sub-plan computes. A pure pattern is safe: matching with a binding
 // already in place yields exactly the solutions that matching without it
 // and then filtering would. A filter is safe only if every variable it
-// mentions is one the sub-plan itself binds — otherwise the enclosing
+// mentions is one its own input binds — otherwise the enclosing
 // bindings are the difference between a type error and a value.
+//
+// Its own input, and not the sub-plan as a whole, because that is where
+// the filter is evaluated. The two differ for `GRAPH ?g { … FILTER(… ?g …)
+// }`: the clause binds ?g, on the way out, and inside it ?g is not in
+// scope, so a ?g bound around the clause must not reach the filter.
 @(private = "file")
 probe_safe :: proc(b: ^Plan_Builder, p: Plan) -> bool {
-	bindable := make([]bool, var_slots_count(b.slots), context.temp_allocator)
-	plan_bindable(p, bindable)
-	return probe_safe_under(b, p, bindable)
-}
-
-@(private = "file")
-probe_safe_under :: proc(b: ^Plan_Builder, p: Plan, bindable: []bool) -> bool {
 	switch v in p {
 	case ^Plan_BGP, ^Plan_Nothing, ^Plan_Unit, ^Plan_Table, ^Plan_Graph_Scan, ^Plan_NPS, ^Plan_Path:
 		// A path operator is safe to correlate for the same reason a
@@ -1598,18 +1814,20 @@ probe_safe_under :: proc(b: ^Plan_Builder, p: Plan, bindable: []bool) -> bool {
 		// runs, so a binding narrows the answer without redefining it.
 		return true
 	case ^Plan_Filter:
+		bindable := make([]bool, var_slots_count(b.slots), context.temp_allocator)
+		plan_bindable(v.input, bindable)
 		for condition in v.conditions {
 			if !expr_within(b.slots, condition, bindable) {
 				return false
 			}
 		}
-		return probe_safe_under(b, v.input, bindable)
+		return probe_safe(b, v.input)
 	case ^Plan_Graph_Bind:
 		// Safe exactly when its body is. Pre-binding ?g is the one case
 		// the operator is glad to see: it hands the binding down to the
 		// graph position instead of checking it afterwards, which is the
 		// join with Ω(?g→i) done early rather than late.
-		return probe_safe_under(b, v.input, bindable)
+		return probe_safe(b, v.input)
 	case ^Plan_Project,
 	     ^Plan_Distinct,
 	     ^Plan_Slice,
@@ -1621,63 +1839,9 @@ probe_safe_under :: proc(b: ^Plan_Builder, p: Plan, bindable: []bool) -> bool {
 	     ^Plan_Order:
 		return false
 	case ^Plan_Union:
-		return probe_safe_under(b, v.left, bindable) && probe_safe_under(b, v.right, bindable)
+		return probe_safe(b, v.left) && probe_safe(b, v.right)
 	case ^Plan_Join:
-		return probe_safe_under(b, v.left, bindable) && probe_safe_under(b, v.right, bindable)
-	}
-	return false
-}
-
-// plan_matches_triples reports whether a sub-plan has a triple pattern
-// anywhere in it — that is, whether anything in it carries the graph
-// position and can bind a GRAPH variable by matching.
-//
-// A graph scan counts. Below a GRAPH ?g clause and outside any nested one,
-// the only scans are those plan building put in front of a path pattern
-// (the Alg_Path case of plan_build), and each binds this clause's graph
-// slot exactly as a triple pattern would.
-@(private = "file")
-plan_matches_triples :: proc(p: Plan) -> bool {
-	switch v in p {
-	case ^Plan_BGP:
-		return len(v.triples) > 0
-	case ^Plan_Graph_Scan:
-		return true
-	case ^Plan_Nothing, ^Plan_Unit, ^Plan_Table, ^Plan_NPS, ^Plan_Path:
-		// A path operator reads the graph position instead of binding it,
-		// so it cannot carry a GRAPH variable by itself — see
-		// plan_has_path.
-		return false
-	case ^Plan_Filter:
-		return plan_matches_triples(v.input)
-	case ^Plan_Project:
-		return plan_matches_triples(v.input)
-	case ^Plan_Distinct:
-		return plan_matches_triples(v.input)
-	case ^Plan_Slice:
-		return plan_matches_triples(v.input)
-	case ^Plan_Extend:
-		return plan_matches_triples(v.input)
-	case ^Plan_Materialized:
-		return plan_matches_triples(v.input)
-	case ^Plan_Graph_Bind:
-		// The triple patterns under a GRAPH clause match in *its* graph
-		// slot, so they can carry no enclosing GRAPH variable however many
-		// of them there are. `GRAPH ?g { GRAPH ?h { ?s ?p ?o } }` has to
-		// enumerate ?g's graphs; nothing below binds it.
-		return false
-	case ^Plan_Group:
-		return plan_matches_triples(v.input)
-	case ^Plan_Order:
-		return plan_matches_triples(v.input)
-	case ^Plan_Union:
-		return plan_matches_triples(v.left) || plan_matches_triples(v.right)
-	case ^Plan_Join:
-		return plan_matches_triples(v.left) || plan_matches_triples(v.right)
-	case ^Plan_Left_Join:
-		return plan_matches_triples(v.left) || plan_matches_triples(v.right)
-	case ^Plan_Minus:
-		return plan_matches_triples(v.left)
+		return probe_safe(b, v.left) && probe_safe(b, v.right)
 	}
 	return false
 }

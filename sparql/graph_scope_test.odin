@@ -193,7 +193,7 @@ test_graph_variable_is_released_between_solutions :: proc(t: ^testing.T) {
 // the graph position over, and nothing was left to bind the outer
 // variable. A GRAPH clause's triple patterns match in *its* graph, which
 // is why its subtree reports carrying no graph position at all
-// (plan_matches_triples) and the outer clause enumerates instead.
+// (graph_free) and the outer clause enumerates instead.
 @(test)
 test_nested_graph_clauses_each_bind_their_own_variable :: proc(t: ^testing.T) {
 	rows, ok := solutions(

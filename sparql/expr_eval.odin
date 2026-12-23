@@ -785,6 +785,41 @@ expr_check :: proc(b: ^Plan_Builder, e: Expr) -> bool {
 	return false
 }
 
+// expr_has_exists reports whether an EXISTS occurs anywhere in an
+// expression, which is to say whether evaluating it reads the store in
+// whatever graph is active.
+@(private)
+expr_has_exists :: proc(e: Expr) -> bool {
+	#partial switch v in e {
+	case ^Exists_Expr:
+		return true
+	case ^Binary_Expr:
+		return expr_has_exists(v.left) || expr_has_exists(v.right)
+	case ^Unary_Expr:
+		return expr_has_exists(v.operand)
+	case ^In_Expr:
+		for item in v.list {
+			if expr_has_exists(item) {
+				return true
+			}
+		}
+		return expr_has_exists(v.value)
+	case ^Builtin_Call:
+		for arg in v.args {
+			if expr_has_exists(arg) {
+				return true
+			}
+		}
+	case ^Function_Call:
+		for arg in v.args {
+			if expr_has_exists(arg) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
 // expr_within reports whether every variable an expression mentions is
 // one the given set of slots can bind. It is what decides whether a
 // filter may be evaluated with an enclosing solution's bindings already

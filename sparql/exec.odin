@@ -206,7 +206,7 @@ Exec_Node :: struct {
 	set_slots:  [dynamic]int,
 	collected:  bool,
 	// A Materialized node that collects per enclosing solution rather
-	// than once, for a blocking operator under GRAPH ?g. See
+	// than once, for what GRAPH ?g has to answer graph by graph. See
 	// Plan_Materialized.correlated.
 	recollect:  bool,
 
@@ -217,6 +217,7 @@ Exec_Node :: struct {
 	// Graph_Scan, and Graph_Bind's internal graph slot
 	graph_slot: int,
 	graph_seen: map[record.Term_ID]bool,
+	graph_list: [dynamic]record.Term_ID, // graph_seen, in the order met
 
 	// Graph_Bind: the query's ?g, and whatever it was bound to when the
 	// operator was entered. The second is not the same as reading the slot
@@ -469,6 +470,13 @@ Exec :: struct {
 	// — a sub-plan is an ordinary operator tree, just one nothing pulls
 	// from until an expression asks.
 	exists_roots: [dynamic]int,
+	// The named graphs this query ranges over, once some graph scan has run
+	// to its end and found them all. Every graph scan in a query asks the
+	// same snapshot the same question, and answering it reads the store, so
+	// it is answered once: a scan that runs per solution, or one of several
+	// in a body, reads this instead.
+	graphs:       [dynamic]record.Term_ID,
+	graphs_known: bool,
 	// The ceiling on what running this query may cost (SPARQL-T-0053).
 	// Armed by query_init and ticked at the four places the engine can
 	// spin: `match_next` above, and `table_next`, `stored_next` and
@@ -505,11 +513,16 @@ exec_init :: proc(
 		slot = UNBOUND
 	}
 	e.nodes = make([dynamic]Exec_Node, allocator)
-	e.root = build_node(e, plan)
+	e.graphs = make([dynamic]record.Term_ID, allocator)
+	// The EXISTS sub-plans go first, and in the order they were registered
+	// — a nested one before the one around it — because collect_all runs in
+	// node order: a MINUS's right side is collected with its filters
+	// applied, so what those filters' EXISTS collect has to be there first.
 	e.exists_roots = make([dynamic]int, allocator)
 	for sub in exists_plans {
 		append(&e.exists_roots, build_node(e, sub))
 	}
+	e.root = build_node(e, plan)
 	// The walk never needs more frames than there are nodes, and a
 	// nested EXISTS walk shares the stack with the walk that asked for
 	// it — hence the doubling rather than a fresh allocation per call.
@@ -573,6 +586,7 @@ exec_destroy :: proc(e: ^Exec) {
 		}
 		delete(node.seen)
 		delete(node.graph_seen)
+		delete(node.graph_list)
 		delete(node.path_starts)
 		delete(node.path_result)
 		delete(node.path_queue)
@@ -583,6 +597,7 @@ exec_destroy :: proc(e: ^Exec) {
 	}
 	delete(e.nodes)
 	delete(e.exists_roots)
+	delete(e.graphs)
 	delete(e.stack)
 	delete(e.work, e.allocator)
 	expr_context_destroy(&e.expr)
@@ -729,6 +744,11 @@ build_node :: proc(e: ^Exec, plan: Plan) -> int {
 		node.kind = .Materialized
 		node.input = build_node(e, v.input)
 		node.recollect = v.correlated
+		if v.correlated {
+			// The bindings it collects inside, to put back once it has. See
+			// the Materialized case of consume.
+			node.saved = make([]record.Term_ID, e.width, e.allocator)
+		}
 		node.rows = make([dynamic][]record.Term_ID, e.allocator)
 		node.set_slots = make([dynamic]int, e.allocator)
 	case ^Plan_Group:
@@ -757,6 +777,7 @@ build_node :: proc(e: ^Exec, plan: Plan) -> int {
 		node.kind = .Graph_Scan
 		node.graph_slot = v.slot
 		node.graph_seen = make(map[record.Term_ID]bool, e.allocator)
+		node.graph_list = make([dynamic]record.Term_ID, e.allocator)
 		node.iters = make([]record.Scan, 1, e.allocator)
 		node.iter_open = make([]bool, 1, e.allocator)
 		node.bound_count = make([]int, 1, e.allocator)
@@ -988,6 +1009,10 @@ start_child :: proc(e: ^Exec, at: int) -> int {
 		if !node.recollect || node.collected {
 			return -1
 		}
+		if !node.started {
+			node.started = true
+			copy(node.saved, e.work)
+		}
 	case .Graph_Bind:
 		// Entering the operator hands the enclosing ?g, if there is one,
 		// down to the graph position the body matches in: §18.5's join
@@ -1082,7 +1107,9 @@ replay_next :: proc(e: ^Exec, at: int) -> (row: []record.Term_ID, ok: bool) {
 // graph_scan_next yields each named graph once. It reads every quad to
 // do it, which is the cost of the store having no way to be asked what
 // graphs it holds; the seen-set keeps the answer a set. A slot bound
-// before it starts is answered by one probe instead (below).
+// before it starts is answered by one probe instead (below), and a scan
+// that starts after another has finished replays what that one found
+// (Exec.graphs).
 @(private = "file")
 graph_scan_next :: proc(
 	e: ^Exec,
@@ -1092,6 +1119,9 @@ graph_scan_next :: proc(
 	ok: bool,
 ) {
 	node := &e.nodes[at]
+	// What this scan bound last is its own doing, and must not read as a
+	// binding from around it.
+	release_set_slots(e, node)
 	if !node.iter_open[0] {
 		// The slot may already be bound — by a VALUES row, by an
 		// enclosing solution, or, in front of a path, by the triple
@@ -1110,14 +1140,27 @@ graph_scan_next :: proc(
 			}
 			return e.work, true
 		}
+		if e.graphs_known {
+			if node.row_at >= len(e.graphs) || !budget_tick(&e.budget) {
+				return nil, false
+			}
+			e.work[node.graph_slot] = e.graphs[node.row_at]
+			append(&node.set_slots, node.graph_slot)
+			node.row_at += 1
+			return e.work, true
+		}
 		node.iters[0] = match_open(e, MATCH_ALL)
 		node.iter_open[0] = true
 	}
 	for {
-		release_set_slots(e, node)
 		quad, more := match_next(e, &node.iters[0])
 		if !more {
 			node.iter_open[0] = false
+			// A scan the budget cut short has not met every graph.
+			if !e.graphs_known && e.budget.stop == .None {
+				e.graphs_known = true
+				append(&e.graphs, ..node.graph_list[:])
+			}
 			return nil, false
 		}
 		graph := quad[QUAD_G]
@@ -1131,6 +1174,7 @@ graph_scan_next :: proc(
 			continue
 		}
 		node.graph_seen[graph] = true
+		append(&node.graph_list, graph)
 		e.work[node.graph_slot] = graph
 		append(&node.set_slots, node.graph_slot)
 		return e.work, true
@@ -1387,6 +1431,13 @@ consume :: proc(
 			return nil, false, node.input
 		}
 		node.collected = true
+		// The sub-plan may have left the working row in any state at all —
+		// a sort or a group replays whole rows over it, and a LIMIT stops
+		// its input without asking it to release what it bound — and the
+		// collected solutions are merged into that row. Left as it was,
+		// only those agreeing with the last one would be.
+		node_reset(e, node.input)
+		copy(e.work, node.saved)
 		out, ok = stored_next(e, at)
 		return out, ok, -1
 
@@ -1432,10 +1483,9 @@ consume :: proc(
 		graph := row[node.graph_slot]
 		found := row[node.graph_var]
 		if found == UNBOUND {
-			// The body did not bind ?g, so the join binds it. A body that
-			// bound no graph either — a solution reached without matching
-			// a triple — leaves it unbound, which is what writing UNBOUND
-			// says.
+			// The body did not bind ?g, so the join binds it. The graph is
+			// always there to bind it to: plan building sees to it that
+			// every solution of the body has one (graph_bind in plan.odin).
 			row[node.graph_var] = graph
 			if graph != UNBOUND {
 				e.work[node.graph_var] = graph
@@ -1648,8 +1698,8 @@ order_release_keys :: proc(e: ^Exec, at: int) {
 
 // blocking_reset returns a Group or an Order to the state it was in
 // before it collected anything, so a correlated re-run recomputes rather
-// than replaying. It is the one thing node_reset does that Materialized
-// and Distinct deliberately do not get.
+// than replaying, and with them a Materialized node that collects per
+// solution. An ordinary Materialized deliberately does not get it.
 @(private = "file")
 blocking_reset :: proc(e: ^Exec, at: int) {
 	node := &e.nodes[at]
@@ -1983,10 +2033,20 @@ node_reset :: proc(e: ^Exec, at: int) {
 		clear(&node.path_expanded)
 		clear(&node.path_nodes)
 		clear(&node.graph_seen)
-		// Deliberately not reset: a Distinct's seen-set and a
-		// Materialized node's collected rows. Both are properties of the
-		// whole sub-plan rather than of one run of it, and re-running a
-		// correlated side must not forget them.
+		clear(&node.graph_list)
+		if len(node.seen) > 0 {
+			// What a Distinct has seen belongs to one run of it. Only a
+			// subquery evaluated per graph is ever run again, and there the
+			// next graph's solutions are not duplicates of the last one's.
+			for key in node.seen {
+				delete(key, e.allocator)
+			}
+			clear(&node.seen)
+		}
+		// Deliberately not reset: a Materialized node's collected rows,
+		// unless it collects per solution (blocking_reset). They are a
+		// property of the whole sub-plan rather than of one run of it, and
+		// re-running a correlated side must not forget them.
 	}
 }
 
@@ -2271,8 +2331,11 @@ nps_unify :: proc(
 		}
 		value := quad[pair[0]]
 		current := e.work[ref.slot]
-		if current != UNBOUND {
-			if current != value {
+		// GRAPH ?g ranges over the named graphs alone: the same exclusion
+		// unify_quad makes, for the same reason.
+		unnamed := pair[0] == QUAD_G && value == STORED_DEFAULT_GRAPH
+		if unnamed || current != UNBOUND {
+			if unnamed || current != value {
 				for i in 0 ..< count {
 					e.work[node.bound_slots[0][i]] = UNBOUND
 				}
