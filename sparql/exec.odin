@@ -197,6 +197,10 @@ Exec_Node :: struct {
 
 	// Distinct
 	seen: map[string]bool,
+	// The slots a solution is compared by, and a row of just those to
+	// compare. A Group has them too, for COUNT(DISTINCT *).
+	compared:     []int,
+	compared_row: []record.Term_ID,
 
 	// Slice
 	start:   int,
@@ -591,6 +595,8 @@ exec_destroy :: proc(e: ^Exec) {
 		delete(node.bound_count, e.allocator)
 		delete(node.keep, e.allocator)
 		delete(node.masked, e.allocator)
+		delete(node.compared, e.allocator)
+		delete(node.compared_row, e.allocator)
 		delete(node.saved, e.allocator)
 		for stored in node.rows {
 			delete(stored, e.allocator)
@@ -701,6 +707,7 @@ build_node :: proc(e: ^Exec, plan: Plan) -> int {
 		node.kind = .Distinct
 		node.input = build_node(e, v.input)
 		node.seen = make(map[string]bool, e.allocator)
+		compare_slots(e, &node, v.graph.slot)
 	case ^Plan_Slice:
 		node.kind = .Slice
 		node.input = build_node(e, v.input)
@@ -779,6 +786,14 @@ build_node :: proc(e: ^Exec, plan: Plan) -> int {
 		node.key_builder = strings.builder_make(e.allocator)
 		node.key_values = make([]Value, len(v.keys), e.allocator)
 		node.key_direct = make([]record.Term_ID, len(v.keys), e.allocator)
+		for aggregate in v.aggregates {
+			if aggregate.agg.star && aggregate.agg.is_distinct {
+				// A group is evaluated one graph at a time, so the graph is
+				// the same for every solution and need not be compared.
+				compare_slots(e, &node, -1)
+				break
+			}
+		}
 		// The bindings in force when the group starts collecting. A
 		// group's own solution is its keys and its aggregates; everything
 		// else in the answer is whatever was already bound around it, and
@@ -826,6 +841,33 @@ detach_project :: proc(e: ^Exec, root: int) {
 	if e.nodes[at].kind == .Project {
 		e.nodes[at].detached = true
 	}
+}
+
+// compare_slots picks what DISTINCT compares two solutions by: the query's
+// variables, and the slot of the graph around it if it has one (see
+// Plan_Distinct).
+@(private = "file")
+compare_slots :: proc(e: ^Exec, node: ^Exec_Node, graph: int) {
+	compared := make([dynamic]int, 0, e.width, e.allocator)
+	for internal, slot in e.expr.slots.internal {
+		if !internal || slot == graph {
+			append(&compared, slot)
+		}
+	}
+	node.compared = make([]int, len(compared), e.allocator)
+	copy(node.compared, compared[:])
+	delete(compared)
+	node.compared_row = make([]record.Term_ID, len(node.compared), e.allocator)
+}
+
+// compared_part is a solution reduced to what it is compared by, in a
+// buffer the next one reuses.
+@(private = "file")
+compared_part :: proc(node: ^Exec_Node, row: []record.Term_ID) -> []record.Term_ID {
+	for slot, i in node.compared {
+		node.compared_row[i] = row[slot]
+	}
+	return node.compared_row
 }
 
 // bind_bound_slots allocates the per-depth record of what a matching
@@ -1408,7 +1450,7 @@ consume :: proc(
 		if !have {
 			return nil, false, -1
 		}
-		key := row_key(row, e.allocator)
+		key := row_key(compared_part(node, row), e.allocator)
 		if key in node.seen {
 			delete(key, e.allocator)
 			return nil, false, node.input
@@ -1614,7 +1656,9 @@ group_accumulate :: proc(e: ^Exec, at: int, row: []record.Term_ID) {
 	state := &node.groups[index]
 	for aggregate, i in plan.aggregates {
 		if aggregate.agg.star {
-			agg_accum_row(&state.accums[i], row)
+			// COUNT(*) counts every solution and compares none.
+			compared := compared_part(node, row) if aggregate.agg.is_distinct else row
+			agg_accum_row(&state.accums[i], compared)
 			continue
 		}
 		agg_accum_value(&state.accums[i], expr_eval(&e.expr, aggregate.agg.expr))
@@ -2882,11 +2926,11 @@ unbind_depth :: proc(e: ^Exec, node: ^Exec_Node, depth: int) {
 	node.bound_count[depth] = 0
 }
 
-// row_key is a solution's identity for DISTINCT: the raw bytes of its
-// term IDs. Deduplication is the one place the streaming path has to
-// retain something, so it is the one place it allocates — and the key is
-// the row's bytes rather than a rendering of its terms, because that is
-// what evaluating over IDs buys.
+// row_key is a solution's identity for DISTINCT: the raw bytes of the term
+// IDs it is compared by (compare_slots). Deduplication is the one place the
+// streaming path has to retain something, so it is the one place it
+// allocates — and the key is the row's bytes rather than a rendering of its
+// terms, because that is what evaluating over IDs buys.
 @(private)
 row_key :: proc(row: []record.Term_ID, allocator: runtime.Allocator) -> string {
 	bytes := transmute([]u8)runtime.Raw_Slice{data = raw_data(row), len = len(row) * size_of(record.Term_ID)}

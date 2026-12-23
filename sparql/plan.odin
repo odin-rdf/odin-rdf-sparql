@@ -264,8 +264,16 @@ Plan_Project :: struct {
 // remove any number of them, so it is implemented as DISTINCT — a legal
 // choice the spec makes explicit, recorded here so the shared node is
 // not mistaken for a conflation.
+//
+// Two solutions are the same when the query's variables agree. What a
+// pattern blank node or a slot of the engine's own holds is in no solution
+// (§18.1.8), so it tells no two apart — with one exception. graph is the
+// graph the operator was built in, and under GRAPH ?g that is a slot: one
+// run of a subquery may answer for every graph, and each graph's solutions
+// are then distinct among themselves (graph_bind).
 Plan_Distinct :: struct {
 	input: Plan,
+	graph: Plan_Ref,
 }
 
 // Plan_Filter drops the solutions whose conditions are not true. The
@@ -780,11 +788,13 @@ plan_build :: proc(b: ^Plan_Builder, a: Algebra) -> (p: Plan, ok: bool) {
 		input := plan_build(b, v.input) or_return
 		node := new(Plan_Distinct, b.allocator)
 		node.input = input
+		node.graph = b.graph
 		return node, true
 	case ^Alg_Reduced:
 		input := plan_build(b, v.input) or_return
 		node := new(Plan_Distinct, b.allocator)
 		node.input = input
+		node.graph = b.graph
 		return node, true
 	case ^Alg_Slice:
 		input := plan_build(b, v.input) or_return

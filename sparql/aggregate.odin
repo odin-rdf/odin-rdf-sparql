@@ -395,7 +395,9 @@ agg_accum_destroy :: proc(a: ^Agg_Accum) {
 }
 
 // agg_accum_row is COUNT(*): the solution itself is the value, so
-// DISTINCT compares whole rows rather than one expression's result.
+// DISTINCT compares whole rows rather than one expression's result. For
+// DISTINCT the row must hold what the solution does and no more: a slot no
+// query variable owns would keep equal solutions apart.
 agg_accum_row :: proc(a: ^Agg_Accum, row: []record.Term_ID) {
 	if a.is_distinct && !agg_first_sighting(a, row_key(row, a.allocator)) {
 		return
